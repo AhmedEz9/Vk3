@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Week 3: VR Grabbing</title>
+    <style>
+      body {
+        margin: 0;
+        background-color: #000;
+      }
+    </style>
+  </head>
+  <body>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+          "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+        }
+      }
+    </script>
+
+    <script type="module">
+      import * as THREE from "three";
+      import {OrbitControls} from "three/addons/controls/OrbitControls.js";
+      import {GLTFLoader} from "three/addons/loaders/GLTFLoader.js";
+      import {VRButton} from "three/addons/webxr/VRButton.js";
+      import {XRControllerModelFactory} from "three/addons/webxr/XRControllerModelFactory.js";
+
+      // --- GLOBAL VARIABLES ---
+      let camera, scene, renderer;
+      let controller1, controller2;
+      let controllerGrip1, controllerGrip2;
+
+      // Raycaster for picking objects
+      let raycaster;
+      const intersected = [];
+      const tempMatrix = new THREE.Matrix4();
+
+      // A group to hold all grabbable objects
+      let group;
+
+      // List of things we CANNOT grab (The names you gave in Blender)
+      // I added 'Grid' and 'Cube' just in case you forgot to rename something
+      const NON_GRABBABLE = [
+        "Landscape",
+        "Water",
+        "Plane",
+        "Sky",
+        "Grid",
+        "Cube",
+      ];
+
+      init();
+      // NOTE: Standard animate() loop is replaced by renderer.setAnimationLoop for VR
+
+      function init() {
+        // 1. Scene & Camera
+        scene = new THREE.Scene();
+        camera = new THREE.PerspectiveCamera(
+          75,
+          window.innerWidth / window.innerHeight,
+          0.1,
+          1000
+        );
+        camera.position.set(0, 1.6, 5); // 1.6m is avg eye height
+
+        // 2. Renderer with XR Enabled
+        renderer = new THREE.WebGLRenderer({antialias: true});
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+        renderer.xr.enabled = true; // CRITICAL FOR VR
+        document.body.appendChild(renderer.domElement);
+
+        // 3. Add VR Button
+        document.body.appendChild(VRButton.createButton(renderer));
+
+        // 4. Lights & Sky
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+        dirLight.position.set(5, 10, 7.5);
+        dirLight.castShadow = true;
+        scene.add(dirLight);
+
+        new THREE.TextureLoader().load("sky.jpg", (texture) => {
+          texture.mapping = THREE.EquirectangularReflectionMapping;
+          scene.background = texture;
+          scene.environment = texture;
+        });
+
+        // 5. Setup Raycaster Group
+        group = new THREE.Group();
+        scene.add(group);
+
+        // 6. Controllers Setup
+
+        // --- Controller 1 (Right) ---
+        controller1 = renderer.xr.getController(0);
+        controller1.addEventListener("selectstart", onSelectStart); // Trigger grab
+        controller1.addEventListener("selectend", onSelectEnd); // Release grab
+        scene.add(controller1);
+
+        // --- Controller 2 (Left) ---
+        controller2 = renderer.xr.getController(1);
+        controller2.addEventListener("selectstart", onSelectStart);
+        controller2.addEventListener("selectend", onSelectEnd);
+        scene.add(controller2);
+
+        // --- Visual Lines (Ray beams) ---
+        const geometry = new THREE.BufferGeometry().setFromPoints([
+          new THREE.Vector3(0, 0, 0),
+          new THREE.Vector3(0, 0, -1),
+        ]);
+        const line = new THREE.Line(geometry);
+        line.name = "line";
+        line.scale.z = 5; // Beam length
+        controller1.add(line.clone());
+        controller2.add(line.clone());
+
+        // 7. Load Custom Controller Model (Your Sword)
+        const controllerModelFactory = new XRControllerModelFactory();
+        const loader = new GLTFLoader();
+
+        // Grip 1 (Visual model holder - Right Hand)
+        // We keep the standard controller for one hand so you can see buttons
+        controllerGrip1 = renderer.xr.getControllerGrip(0);
+        controllerGrip1.add(
+          controllerModelFactory.createControllerModel(controllerGrip1)
+        );
+        scene.add(controllerGrip1);
+
+        // Grip 2 (Left Hand) - We attach YOUR custom sword here
+        controllerGrip2 = renderer.xr.getControllerGrip(1);
+
+        // UPDATED PATH: Looks inside the folder "low_poly_sword"
+        loader.load(
+          "low_poly_sword/controller.gltf",
+          (gltf) => {
+            const myModel = gltf.scene;
+
+            // Adjust these numbers to fit the handle in your hand
+            myModel.scale.set(0.15, 0.15, 0.15); // Scale of sword
+            myModel.rotation.x = -Math.PI / 2; // Point forward
+            myModel.rotation.y = Math.PI; // Flip if backwards
+
+            controllerGrip2.add(myModel);
+          },
+          undefined,
+          (e) => console.error("Could not load sword. Check file path!")
+        );
+
+        scene.add(controllerGrip2);
+
+        // 8. Raycaster Logic
+        raycaster = new THREE.Raycaster();
+
+        // 9. Load Your World
+        loader.load("model.glb", (gltf) => {
+          const model = gltf.scene;
+
+          // CRITICAL: We add the world to the "group" so Raycaster can see it
+          group.add(model);
+
+          // Shadows
+          model.traverse((node) => {
+            if (node.isMesh) {
+              node.castShadow = true;
+              node.receiveShadow = true;
+            }
+          });
+        });
+
+        // Start the VR Loop
+        renderer.setAnimationLoop(render);
+      }
+
+      // --- GRABBING LOGIC FUNCTIONS ---
+
+      function onSelectStart(event) {
+        const controller = event.target;
+        const intersections = getIntersections(controller);
+
+        if (intersections.length > 0) {
+          const intersection = intersections[0];
+          const object = intersection.object;
+
+          // FILTER: Only grab if NOT in our "Do Not Touch" list
+          // We check the object name and its parent's name just to be safe
+          if (
+            !NON_GRABBABLE.includes(object.name) &&
+            !NON_GRABBABLE.includes(object.parent?.name)
+          ) {
+            // Highlight red
+            object.material.emissive.b = 1;
+            // Attach object to controller (The "Grab")
+            controller.attach(object);
+            controller.userData.selected = object;
+          }
+        }
+      }
+
+      function onSelectEnd(event) {
+        const controller = event.target;
+        if (controller.userData.selected !== undefined) {
+          const object = controller.userData.selected;
+          // Un-highlight
+          object.material.emissive.b = 0;
+          // Put it back in the world group
+          group.attach(object);
+          controller.userData.selected = undefined;
+        }
+      }
+
+      function getIntersections(controller) {
+        tempMatrix.identity().extractRotation(controller.matrixWorld);
+        raycaster.ray.origin.setFromMatrixPosition(controller.matrixWorld);
+        raycaster.ray.direction.set(0, 0, -1).applyMatrix4(tempMatrix);
+        // Raycast against the GROUP (all objects)
+        return raycaster.intersectObjects(group.children, true);
+      }
+
+      // Highlight objects when hovering
+      function intersectObjects(controller) {
+        if (controller.userData.selected !== undefined) return; // Don't highlight if holding something
+
+        const line = controller.getObjectByName("line");
+        const intersections = getIntersections(controller);
+
+        if (intersections.length > 0) {
+          const intersection = intersections[0];
+          const object = intersection.object;
+
+          // Check filter again for hover effect
+          if (
+            !NON_GRABBABLE.includes(object.name) &&
+            !NON_GRABBABLE.includes(object.parent?.name)
+          ) {
+            object.material.emissive.r = 1; // Red hover glow
+            intersected.push(object);
+            line.scale.z = intersection.distance;
+          }
+        } else {
+          line.scale.z = 5;
+        }
+      }
+
+      function cleanIntersected() {
+        while (intersected.length) {
+          const object = intersected.pop();
+          object.material.emissive.r = 0; // Turn off glow
+        }
+      }
+
+      // --- MAIN LOOP ---
+      function render() {
+        cleanIntersected();
+        intersectObjects(controller1);
+        intersectObjects(controller2);
+        renderer.render(scene, camera);
+      }
+
+      // Resize handler
+      window.addEventListener("resize", () => {
+        camera.aspect = window.innerWidth / window.innerHeight;
+        camera.updateProjectionMatrix();
+        renderer.setSize(window.innerWidth, window.innerHeight);
+      });
+    </script>
+  </body>
+</html>
